@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Login</title>
+  </head>
+  <body>
+    <main>
+      <h1>Login</h1>
+
+      {{if .Error}}
+      <p style="color: red">{{.Error}}</p>
+      {{end}}
+
+      {{if .IsSessionPage}}
+        <div id="session-qr"></div>
+        <a href="{{.Path}}login?session_id={{.SessionId}}&redirect={{.Redirect}}">Link</a>
+
+        <a href="{{.Path}}login/session?session_id={{.SessionId}}&redirect={{.Redirect}}">Refresh</a>
+
+
+      {{else}}
+      {{if .Success}}
+      <p style="color: green">Login successful - continue on other device</p>
+      {{else}}
+      
+      <button type="button" onclick="location.href='/auth/session?redirect={{.Redirect}}'">Login Session</button>
+      <form method="post" action="{{.Path}}login">
+        <input type="hidden" name="redirect" value="{{.Redirect}}">
+        <input type="hidden" name="session_id" value="{{.SessionId}}">
+        <label>
+          Username<br />
+          <input type="text" name="username" required />
+        </label>
+        <br /><br />
+
+        <label>
+          Password<br />
+          <input type="password" name="password" required />
+        </label>
+        <br /><br />
+
+        <button type="submit">Login</button>
+      </form>
+      {{end}}
+      {{end}}
+    </main>
+  </body>
+</html>

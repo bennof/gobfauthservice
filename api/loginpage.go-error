@@ -1,0 +1,216 @@
+package api
+
+import (
+	"net/http"
+	"net/url"
+	"time"
+
+	"github.com/bennof/go-bfauthservice/auth"
+	"github.com/bennof/go-bfwebservice/server"
+	"github.com/bennof/go-bfwebservice/templates"
+)
+
+type LoginPageHandler struct {
+	Auth         *auth.Service
+	Templates    *templates.TemplateSet
+	TemplateName string
+
+	SessionMgr auth.LoginSessionManager
+
+	// Where to redirect after successful login
+	RedirectTo   string
+	UrlPath      string
+	AllowedHosts []string
+}
+
+type LoginPageHandlerConfig struct {
+	TemplateName  string   `json:"template"`
+	RedirectTo    string   `json:"default_redirect"`
+	UrlPath       string   `json:"login_url"`
+	AllowedHosts  []string `json:"allowed_hosts"`
+	UseSessionMgr int      `json:"use_session_manager"`
+}
+
+func DefaultLoginPageHandlerConfig() LoginPageHandlerConfig {
+	return LoginPageHandlerConfig{
+		TemplateName:  "login.html",
+		RedirectTo:    "/",
+		UrlPath:       "/login",
+		AllowedHosts:  []string{},
+		UseSessionMgr: int(5 * time.Minute),
+	}
+}
+
+type LoginRequestData struct {
+	SessionId    string `json:"session_id"`
+	Redirect     string `json:"redirect"`
+	Path         string `json:"login_path"`
+	Error        string `json:"error"`
+	LoginSuccess bool   `json:"success"`
+	SessionLogin string `json:"session_login"`
+}
+
+func NewLoginPageHandler(auth_service *auth.Service, tmpls *templates.TemplateSet, cfg ...LoginPageHandlerConfig) *LoginPageHandler {
+	// Start with defaults
+	c := DefaultLoginPageHandlerConfig()
+	if len(cfg) > 0 {
+		c = cfg[0]
+	}
+
+	var sm auth.LoginSessionManager
+
+	if c.UseSessionMgr > 0 {
+		sm = auth.NewMemLoginSessionMgr(time.Duration(c.UseSessionMgr))
+	}
+
+	return &LoginPageHandler{
+		Auth:         auth_service,
+		Templates:    tmpls,
+		TemplateName: c.TemplateName,
+		RedirectTo:   c.RedirectTo,
+		UrlPath:      c.UrlPath,
+		AllowedHosts: c.AllowedHosts,
+		SessionMgr:   sm,
+	}
+}
+
+func (h *LoginPageHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	switch r.Method {
+
+	case http.MethodGet:
+		h.renderForm(w, r, nil)
+		return
+
+	case http.MethodPost:
+		h.handleLogin(w, r)
+		return
+
+	default:
+		server.MethodNotAllowed(w, r)
+	}
+}
+
+func (h *LoginPageHandler) renderForm(w http.ResponseWriter, r *http.Request, data *LoginRequestData) {
+	var result *LoginRequestData
+
+	if data != nil {
+		result = data
+	} else {
+		q := r.URL.Query()
+		redirect := q.Get("redirect")
+		session_id := q.Get("session_id")
+
+		if session_login == "true" && h.SessionMgr != nil {
+			session_id = h.SessionMgr.CreateLoginSession()
+		}
+
+		if !h.isAllowedRedirect(redirect) {
+			redirect = h.RedirectTo
+		}
+
+		result = &LoginRequestData{
+			SessionId:    session_id,
+			Redirect:     redirect,
+			Path:         h.UrlPath,
+			Error:        "",
+			SessionLogin: session_login,
+		}
+	}
+
+	_ = h.Templates.RenderWithLayout(w, h.TemplateName, h.TemplateName, result)
+}
+
+func (h *LoginPageHandler) handleLogin(w http.ResponseWriter, r *http.Request) {
+	if err := r.ParseForm(); err != nil {
+		server.BadRequest(w, r)
+		return
+	}
+	username := r.FormValue("username")
+	password := r.FormValue("password")
+	redirect := r.FormValue("redirect")
+	session_id := r.FormValue("session_id")
+
+	if !h.isAllowedRedirect(redirect) {
+		redirect = h.RedirectTo
+	}
+
+	var uid string
+	var err error
+	if session_id != "" {
+		uId, err := h.SessionMgr.GetUserFromSession(session_id)
+		if err == nil {
+			uid = *uId
+			session_id = ""
+		} else if err == auth.ErrNotApproved {
+			err = nil
+		}
+	}
+
+	var access, refresh string
+	if uid != "" {
+		access, refresh, uid, _, err = h.Auth.GetTokensFromUserID(
+			r.Context(),
+			uid,
+		)
+	} else {
+		access, refresh, uid, _, err = h.Auth.Login(
+			r.Context(),
+			username,
+			password,
+		)
+	}
+
+	if err != nil {
+		h.renderForm(w, r, &LoginRequestData{
+			SessionId: session_id,
+			Redirect:  redirect,
+			Path:      h.UrlPath,
+			Error:     "Invalid credentials",
+		})
+		return
+	}
+
+	if session_id != "" {
+		h.SessionMgr.SetUserToSession(session_id, uid)
+
+		h.renderForm(w, r, &LoginRequestData{
+			SessionId:    session_id,
+			Redirect:     redirect,
+			Path:         h.UrlPath,
+			Error:        "",
+			LoginSuccess: true,
+		})
+		return
+	}
+
+	// Redirect with token in fragment (never sent to server)
+	http.Redirect(
+		w,
+		r,
+		redirect+"#access_token="+access+"&refresh_token="+refresh,
+		http.StatusSeeOther,
+	)
+}
+
+func (h *LoginPageHandler) isAllowedRedirect(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+
+	if !u.IsAbs() {
+		return true // internal
+	}
+
+	if u.Scheme != "https" {
+		return false
+	}
+
+	for _, h := range h.AllowedHosts {
+		if u.Host == h {
+			return true
+		}
+	}
+	return false
+}
